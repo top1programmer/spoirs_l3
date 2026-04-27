@@ -222,10 +222,11 @@ class UDPClient:
         base = offset // UDP_DATA_SIZE
         total = self.packet_count(filesize)
 
-        received = {}   # вместо списка
+        received = {}
 
         retries = 0
         last_progress = time.time()
+        last_ack_time = 0
         start_time = time.time()
         packets = 0
 
@@ -234,13 +235,24 @@ class UDPClient:
             buf = io.BufferedWriter(f, buffer_size=BUFFER_SIZE)
 
             while base < total:
-                base, got, count = self.read_packets(received, buf, base)
+                old_base = base
 
+                base, got, count = self.read_packets(received, buf, base)
                 packets += count
+
+                now_ts = time.time()
+
+                if base != old_base:
+                    self.send_ack(base)
+                    last_ack_time = now_ts
+
+                elif now_ts - last_ack_time > 0.15:
+                    self.send_ack(base)
+                    last_ack_time = now_ts
 
                 if got:
                     retries = 0
-                    last_progress = time.time()
+                    last_progress = now_ts
                 else:
                     retries += 1
 
@@ -248,7 +260,8 @@ class UDPClient:
 
             buf.flush()
 
-        self.send_final_acks(base)
+        for _ in range(5):
+            self.send_ack(base)
 
         speed = self.calc_speed(filesize - offset, start_time)
         print(f"[UDP download] packets={packets}")
@@ -258,6 +271,7 @@ class UDPClient:
     def read_packets(self, received, buf, base):
         got = False
         count = 0
+        moved_any = False
 
         while True:
             try:
@@ -280,16 +294,13 @@ class UDPClient:
                 received[seq] = data[4:]
                 count += 1
 
-            moved = False
-
             while base in received:
                 buf.write(received.pop(base))
                 base += 1
-                moved = True
+                moved_any = True
 
-            if moved:
-                got = True
-                self.send_ack(base)   # ACK сразу при продвижении окна
+        if moved_any:
+            got = True
 
         return base, got, count
 

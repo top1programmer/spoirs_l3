@@ -20,16 +20,9 @@ from common.config import *
 TRANSFER_CHUNK = 64 * 1024
 
 
-def send_ok_tcp(sock, msg=''):
-    sock.sendall(f"OK {msg}\r\n".encode())
-
-
-def send_error_tcp(sock, msg):
-    sock.sendall(f"ERROR {msg}\r\n".encode())
-
-
 class TCPClient:
     def __init__(self, conn, addr):
+        self.want_close = False
         self.conn = conn
         self.addr = addr
 
@@ -132,6 +125,9 @@ class TCPClient:
         if self.state == 'DOWNLOAD' and not self.send_buffer:
             return self.handle_download_chunk()
 
+        if self.want_close and not self.send_buffer:
+            return False
+
         return True
 
     def queue(self, text):
@@ -148,9 +144,10 @@ class TCPClient:
         cmd = parts[0].upper()
         args = parts[1] if len(parts) > 1 else ''
 
-        if cmd in ('CLOSE', 'QUIT', 'EXIT'):
+        if cmd in ('CLOSE','QUIT','EXIT'):
             self.queue("BYE\r\n")
-            return False
+            self.want_close = True
+            return True
 
         if cmd == 'ECHO':
             self.queue(args + "\r\n")
@@ -324,7 +321,8 @@ class TCPClient:
             f"DOWNLOAD complete. Speed: {speed:.2f} KB/s\r\n"
         )
 
-        self.state = 'COMMAND'
+        self.want_close = True
+        self.state='COMMAND'
 
     # ==========================================
     # speed

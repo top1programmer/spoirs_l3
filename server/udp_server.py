@@ -1,464 +1,669 @@
-# server/udp_server.py
-import io
+# ==========================================================
+# FILE: server/udp_server.py
+# ЛР3 UDP server (Part 1)
+# State machine + select() + multi-client
+# Совместим с твоим udp_client.py
+# ==========================================================
+
 import os
-import shlex
-import socket
-import struct
 import time
+import struct
 
 from common.config import *
 
 
-class UDPServer:
+# ==========================================================
+# helpers
+# ==========================================================
+def now():
+    return time.time()
+
+
+def send_text(sock, addr, text):
+    sock.sendto(text.encode(), addr)
+
+
+def packet_count(size):
+    return (size + UDP_DATA_SIZE - 1) // UDP_DATA_SIZE
+
+
+# ==========================================================
+# UDP Session
+# ==========================================================
+class UDPSession:
     def __init__(self, sock, addr):
+        self.debug_last = 0
+        self.last_ack_seen = -1
         self.sock = sock
-        self.client_addr = addr
-        self.last_activity = time.time()
+        self.addr = addr
 
-        self.sock.settimeout(UDP_TIMEOUT)
-        self.setup_buffers()
+        self.state = 'COMMAND'
+        self.inbox = []
 
-    # ==========================================================
+        self.last_activity = now()
+
+        self.file = None
+        self.filename = ''
+        self.filesize = 0
+        self.offset = 0
+        self.start_time = 0
+
+        # upload state
+        self.upload_base = 0
+        self.upload_chunks = {}
+
+        # download state
+        self.download_base = 0
+        self.next_seq = 0
+        self.total_packets = 0
+        self.sent_cache = {}
+
+        print(f"[+] UDP client {addr}")
+
+    # ======================================================
     # common
-    # ==========================================================
-    def setup_buffers(self):
+    # ======================================================
+    def touch(self):
+        self.last_activity = now()
+
+    def expired(self):
+        return now() - self.last_activity > 60
+
+    def close(self):
         try:
-            self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 16 * 1024 * 1024)
-            self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 16 * 1024 * 1024)
-        except Exception:
+            if self.file:
+                self.file.close()
+        except:
             pass
 
-    def update_activity(self):
-        self.last_activity = time.time()
+        print(f"[-] UDP client {self.addr}")
 
-    def sendto(self, data):
-        try:
-            self.sock.sendto(data, self.client_addr)
-        except Exception:
-            pass
+    def push_packet(self, data):
+        self.inbox.append(data)
+        self.touch()
 
     def send_ack(self, seq):
-        self.sendto(struct.pack('!I', seq))
-
-    def send_ok(self, msg=''):
-        self.sendto(f"ACK OK {msg}".encode() if msg else b"ACK OK")
-
-    def send_error(self, msg):
-        self.sendto(f"ACK ERROR {msg}".encode())
-
-    def recv_packet(self):
-        try:
-            return self.sock.recvfrom(UDP_BUFFER_SIZE)
-        except BlockingIOError:
-            return None
-        except socket.timeout:
-            return None
-
-    def packet_count(self, filesize):
-        return (filesize + UDP_DATA_SIZE - 1) // UDP_DATA_SIZE
-
-    # ==========================================================
-    # upload
-    # ==========================================================
-    def handle_upload(self, args):
-        params = self.parse_upload_args(args)
-        if not params:
-            return
-
-        filename, filesize, offset = params
-
-        os.makedirs(INCOMPLETE_DIR, exist_ok=True)
-        os.makedirs(UPLOAD_DIR, exist_ok=True)
-
-        temp_path = os.path.join(INCOMPLETE_DIR, filename)
-        final_path = os.path.join(UPLOAD_DIR, filename)
-
-        current_size = self.file_size(temp_path)
-
-        if current_size != offset:
-            self.send_error(f"expected offset {current_size}")
-            return
-
-        expected_seq = offset // UDP_DATA_SIZE
-        total_packets = self.packet_count(filesize)
-
-        self.send_ok(str(expected_seq))
-
-        ok = self.receive_upload_file(
-            temp_path,
-            expected_seq,
-            total_packets
+        self.sock.sendto(
+            struct.pack('!I', seq),
+            self.addr
         )
 
-        if not ok:
+    def speed_kb(self, size):
+        dt = now() - self.start_time
+
+        if dt <= 0:
+            return 0
+
+        return size / dt / 1024
+
+    # ======================================================
+    # packet entry
+    # ======================================================
+    def on_packet(self, data):
+        if self.state == 'COMMAND':
+            self.handle_command_packet(data)
             return
 
-        self.finish_upload(temp_path, final_path, filesize)
+        self.push_packet(data)
 
-    def parse_upload_args(self, args):
+    # ======================================================
+    # command mode
+    # ======================================================
+    def handle_command_packet(self, data):
         try:
-            parts = shlex.split(args)
-            filename = parts[0]
+            line = data.decode().strip()
+        except:
+            return
+
+        if not line:
+            return
+
+        parts = line.split(maxsplit=1)
+
+        cmd = parts[0].upper()
+        args = parts[1] if len(parts) > 1 else ''
+
+        if cmd == 'TIME':
+            self.cmd_time()
+            return
+
+        if cmd == 'ECHO':
+            self.cmd_echo(args)
+            return
+
+        if cmd in ('QUIT', 'EXIT', 'CLOSE'):
+            self.cmd_close()
+            return
+
+        if cmd == 'UPLOAD':
+            self.cmd_upload(args)
+            return
+
+        if cmd == 'DOWNLOAD':
+            self.cmd_download(args)
+            return
+
+        send_text(
+            self.sock,
+            self.addr,
+            "ERROR unknown command\n"
+        )
+
+    # ======================================================
+    # commands
+    # ======================================================
+    def cmd_time(self):
+        send_text(
+            self.sock,
+            self.addr,
+            time.strftime(
+                "%Y-%m-%d %H:%M:%S"
+            ) + "\n"
+        )
+
+    def cmd_echo(self, text):
+        send_text(
+            self.sock,
+            self.addr,
+            text + "\n"
+        )
+
+    def cmd_close(self):
+        send_text(
+            self.sock,
+            self.addr,
+            "BYE\n"
+        )
+
+        self.state = 'CLOSED'
+
+    # ======================================================
+    # upload start
+    # ======================================================
+    def cmd_upload(self, args):
+        try:
+            parts = args.split()
+
+            filename = os.path.basename(
+                parts[0]
+            )
+
             filesize = int(parts[1])
-            offset = int(parts[2]) if len(parts) > 2 else 0
-            return filename, filesize, offset
-        except Exception:
-            self.send_error("invalid args")
-            return None
 
-    def file_size(self, path):
+            offset = int(parts[2]) \
+                if len(parts) > 2 else 0
+
+        except:
+            send_text(
+                self.sock,
+                self.addr,
+                "ERROR bad args\n"
+            )
+            return
+
+        os.makedirs(
+            INCOMPLETE_DIR,
+            exist_ok=True
+        )
+
+        path = os.path.join(
+            INCOMPLETE_DIR,
+            filename
+        )
+
+        current = 0
+
         if os.path.exists(path):
-            return os.path.getsize(path)
-        return 0
+            current = os.path.getsize(path)
 
-    def receive_upload_file(self, path, expected_seq, total_packets):
-        received = {}
-        last_progress = time.time()
+        if current != offset:
+            send_text(
+                self.sock,
+                self.addr,
+                f"ERROR {current}\n"
+            )
+            return
 
-        with open(path, 'ab') as raw:
-            raw.seek(expected_seq * UDP_DATA_SIZE)
-            buf = io.BufferedWriter(raw, buffer_size=BUFFER_SIZE)
+        self.file = open(path, 'r+b' if os.path.exists(path) else 'wb')
+        self.file.seek(offset)
 
-            while expected_seq < total_packets:
-                self.collect_upload_packets(received)
-                new_seq = self.flush_upload_packets(
-                    buf,
-                    received,
-                    expected_seq
-                )
+        self.filename = filename
+        self.filesize = filesize
+        self.offset = offset
 
-                if new_seq != expected_seq:
-                    expected_seq = new_seq
-                    last_progress = time.time()
-                    self.update_activity()
+        self.upload_base = \
+            offset // UDP_DATA_SIZE
 
-                self.send_ack(expected_seq)
+        self.upload_chunks = {}
 
-                if time.time() - last_progress > 30:
-                    print("[UDP upload] stalled")
-                    buf.flush()
-                    return False
+        self.start_time = now()
 
-            buf.flush()
+        self.state = 'UPLOAD'
 
-        self.send_final_acks(expected_seq)
-        return True
+        send_text(
+            self.sock,
+            self.addr,
+            f"OK {current}\n"
+        )
 
-    def collect_upload_packets(self, received):
-        for _ in range(1024):
-            packet = self.recv_packet()
+    # ======================================================
+    # download start
+    # ======================================================
+    def cmd_download(self, args):
+        try:
+            parts = args.split()
 
-            if not packet:
-                break
+            filename = os.path.basename(
+                parts[0]
+            )
 
-            data, addr = packet
+            offset = int(parts[1]) \
+                if len(parts) > 1 else 0
 
-            if addr != self.client_addr:
-                continue
+        except:
+            send_text(
+                self.sock,
+                self.addr,
+                "ERROR bad args\n"
+            )
+            return
+
+        path = os.path.join(
+            UPLOAD_DIR,
+            filename
+        )
+
+        if not os.path.exists(path):
+            send_text(
+                self.sock,
+                self.addr,
+                "ERROR no file\n"
+            )
+            return
+
+        self.file = open(path, 'rb')
+
+        self.filesize = os.path.getsize(path)
+
+        self.file.seek(offset)
+
+        self.filename = filename
+        self.offset = offset
+
+        self.download_base = \
+            offset // UDP_DATA_SIZE
+
+        self.next_seq = \
+            self.download_base
+
+        self.total_packets = packet_count(
+            self.filesize
+        )
+
+        self.sent_cache = {}
+
+        self.start_time = now()
+
+        self.state = 'DOWNLOAD'
+
+        send_text(
+            self.sock,
+            self.addr,
+            f"OK {self.filesize} {offset}\n"
+        )
+
+            # ======================================================
+    # upload tick
+    # ======================================================
+    def tick_upload(self):
+        count = 0
+
+        while self.inbox and count < 1024:
+            count += 1
+
+            data = self.inbox.pop(0)
 
             if len(data) < 4:
                 continue
 
-            seq = struct.unpack('!I', data[:4])[0]
+            seq = struct.unpack(
+                '!I',
+                data[:4]
+            )[0]
 
-            if seq not in received:
-                received[seq] = data[4:]
+            if seq < self.upload_base:
+                continue
 
-    def flush_upload_packets(self, buf, received, expected_seq):
-        while expected_seq in received:
-            buf.write(received.pop(expected_seq))
-            expected_seq += 1
+            if seq >= self.upload_base + WINDOW_SIZE:
+                continue
 
-        return expected_seq
+            if seq not in self.upload_chunks:
+                self.upload_chunks[seq] = data[4:]
 
-    def send_final_acks(self, seq):
-        for _ in range(5):
-            self.send_ack(seq)
-            time.sleep(0.001)
+        moved = False
 
-    def finish_upload(self, temp_path, final_path, filesize):
-        try:
-            os.replace(temp_path, final_path)
-        except Exception:
-            pass
+        while self.upload_base in self.upload_chunks:
+            chunk = self.upload_chunks.pop(
+                self.upload_base
+            )
 
-        self.sendto(b"UPLOAD complete")
-        print(f"[UDP upload] FINISHED {filesize} bytes from {self.client_addr}")
+            self.file.write(chunk)
 
-    # ==========================================================
-    # download
-    # ==========================================================
-    def handle_download(self, args):
-        params = self.parse_download_args(args)
-        if not params:
-            return
+           
 
-        filename, offset = params
-        filepath = os.path.join(UPLOAD_DIR, filename)
+            self.upload_base += 1
+            moved = True
 
-        if not os.path.exists(filepath):
-            self.send_error("file not found")
-            return
+        self.file.flush()
 
-        filesize = os.path.getsize(filepath)
+        if moved:
+            self.send_ack(
+                self.upload_base
+            )
 
-        self.send_ok(f"{filesize} {offset}")
-        self.send_download_file(filepath, filesize, offset)
+        current = self.file.tell()
 
-    def parse_download_args(self, args):
-        try:
-            parts = shlex.split(args)
-            filename = parts[0]
-            offset = int(parts[1]) if len(parts) > 1 else 0
-            return filename, offset
-        except Exception:
-            self.send_error("invalid args")
-            return None
+        if current >= self.filesize:
+            self.finish_upload()
 
-    def send_download_file(self, filepath, filesize, offset):
-        base = offset // UDP_DATA_SIZE
-        next_seq = base
-        last_ack = base - 1
+    # ======================================================
+    # finish upload
+    # ======================================================
+    def finish_upload(self):
+        self.file.close()
+        self.file = None
 
-        total = self.packet_count(filesize)
-
-        retries = 0
-        start_time = time.time()
-        last_progress = start_time
-
-        cache = {}
-
-        packet_buf = bytearray(UDP_HEADER_SIZE + UDP_DATA_SIZE)
-        mv = memoryview(packet_buf)
-
-        sent_packets = 0
-        resent_packets = 0
-
-        BURST = 128
-
-        with open(filepath, 'rb') as f:
-            f.seek(offset)
-
-            while last_ack < total - 1:
-
-                # send only burst packets
-                limit = min(next_seq + BURST, base + WINDOW_SIZE, total)
-
-                while next_seq < limit:
-
-                    if next_seq not in cache:
-                        packet = self.build_packet(f, mv, next_seq)
-                        if packet is None:
-                            break
-                        cache[next_seq] = packet
-
-                    self.sendto(cache[next_seq])
-
-                    next_seq += 1
-                    sent_packets += 1
-
-                # immediately read ACK
-                ack = self.read_ack(last_ack)
-
-                if ack > last_ack:
-                    while base < ack:
-                        cache.pop(base, None)
-                        base += 1
-
-                    last_ack = ack
-                    retries = 0
-                    last_progress = time.time()
-
-                else:
-                    retries += 1
-
-                    # resend first lost packets
-                    end = min(base + 32, total)
-
-                    for seq in range(base, end):
-                        packet = cache.get(seq)
-                        if packet:
-                            self.sendto(packet)
-                            resent_packets += 1
-
-                if retries > MAX_RETRIES:
-                    print("[UDP download] aborted")
-                    return
-
-                if time.time() - last_progress > 15:
-                    print("[UDP download] stalled")
-                    return
-
-        elapsed = time.time() - start_time
-        speed = (filesize - offset) / elapsed / 1024 if elapsed > 0 else 0
-
-        self.sendto(
-            f"DOWNLOAD complete. Speed: {speed:.2f} KB/s".encode()
+        src = os.path.join(
+            INCOMPLETE_DIR,
+            self.filename
         )
 
-        print(f"[UDP download] packets={sent_packets} retrans={resent_packets}")
+        dst = os.path.join(
+            UPLOAD_DIR,
+            self.filename
+        )
 
-    def send_window(self, f, cache, mv, base, next_seq, total):
-        limit = min(base + WINDOW_SIZE, total)
+        os.makedirs(
+            UPLOAD_DIR,
+            exist_ok=True
+        )
+
+        os.replace(src, dst)
+
+        speed = self.speed_kb(
+            self.filesize - self.offset
+        )
+
+        send_text(
+            self.sock,
+            self.addr,
+            f"UPLOAD complete "
+            f"{speed:.2f} KB/s\n"
+        )
+
+        self.state = 'COMMAND'
+
+    # ======================================================
+    # download tick
+    # ======================================================
+    def tick_download(self):
+        if not self.file:
+            return
+
+        # 1. обработать ACK
+        self.read_download_acks()
+
+        # 2. resend старых (ограниченно)
+        self.resend_old_packets()
+
+        # 3. новые пакеты
+        self.send_new_packets()
+
+        # 4. завершение
+        if (
+            self.download_base >= self.total_packets
+            and not self.sent_cache
+        ):
+            self.finish_download()
+
+    # ======================================================
+    # read ACKs
+    # ======================================================
+    def read_download_acks(self):
+        best = self.download_base
 
         count = 0
 
-        while next_seq < limit:
-            if next_seq not in cache:
-                packet = self.build_packet(f, mv, next_seq)
-                if not packet:
-                    break
-                cache[next_seq] = packet
-
-            self.sendto(cache[next_seq])
-
-            next_seq += 1
+        while self.inbox and count < 4096:
             count += 1
 
-            if count % 128 == 0:
-                time.sleep(0)
-
-        return next_seq
-
-    def build_packet(self, f, mv, seq):
-        data = f.read(UDP_DATA_SIZE)
-
-        if not data:
-            return None
-
-        struct.pack_into('!I', mv.obj, 0, seq)
-        mv[UDP_HEADER_SIZE:UDP_HEADER_SIZE + len(data)] = data
-
-        return bytes(mv[:UDP_HEADER_SIZE + len(data)])
-
-    def read_ack(self, last_ack):
-        best = last_ack
-
-        old = self.sock.gettimeout()
-        self.sock.settimeout(0.01)
-
-        for _ in range(4096):
-            packet = self.recv_packet()
-
-            if not packet:
-                break
-
-            data, addr = packet
-
-            if addr != self.client_addr:
-                continue
+            data = self.inbox.pop(0)
 
             if len(data) != 4:
                 continue
 
-            ack = struct.unpack('!I', data)[0]
+            ack = struct.unpack(
+                '!I',
+                data
+            )[0]
 
             if ack > best:
                 best = ack
 
-        self.sock.settimeout(old)
-        return best
+        if best > self.download_base:
+            self.download_base = best
 
-    def slide_window(self, cache, base, ack):
-        while base < ack:
-            cache.pop(base, None)
-            base += 1
+            remove = []
 
-        return base
+            for seq in self.sent_cache:
+                if seq < best:
+                    remove.append(seq)
 
-    def resend_window(self, cache, base, next_seq):
-        end = min(base + 256, next_seq)
+            for seq in remove:
+                del self.sent_cache[seq]
 
-        for seq in range(base, end):
-            packet = cache.get(seq)
+    # ======================================================
+    # resend old
+    # ======================================================
+    def resend_old_packets(self):
+        t = now()
 
-            if packet:
-                self.sendto(packet)
+        resent = 0
+        limit = 4
 
-    # ==========================================================
-    # loop
-    # ==========================================================
+        # сначала самые старые seq
+        for seq in sorted(
+            self.sent_cache.keys()
+        ):
+            if resent >= limit:
+                return
+
+            packet, ts = self.sent_cache[seq]
+
+            if t - ts < UDP_TIMEOUT:
+                continue
+
+            try:
+                self.sock.sendto(
+                    packet,
+                    self.addr
+                )
+            except BlockingIOError:
+                return
+            except OSError:
+                return
+
+            self.sent_cache[seq] = (
+                packet,
+                t
+            )
+
+            resent += 1
+
+    # ======================================================
+    # send new
+    # ======================================================
+    def send_new_packets(self):
+        sent = 0
+        limit = 32
+
+        while (
+            self.next_seq <
+            self.download_base + WINDOW_SIZE
+            and
+            self.next_seq <
+            self.total_packets
+            and
+            sent < limit
+        ):
+            data = self.file.read(
+                UDP_DATA_SIZE
+            )
+
+            if not data:
+                return
+
+            packet = struct.pack(
+                '!I',
+                self.next_seq
+            ) + data
+
+            try:
+                self.sock.sendto(
+                    packet,
+                    self.addr
+                )
+            except BlockingIOError:
+                return
+            except OSError:
+                return
+
+            self.sent_cache[
+                self.next_seq
+            ] = (
+                packet,
+                now()
+            )
+
+            self.next_seq += 1
+            sent += 1
+
+    # ======================================================
+    # finish download
+    # ======================================================
+    def finish_download(self):
+        self.file.close()
+        self.file = None
+
+        speed = self.speed_kb(
+            self.filesize - self.offset
+        )
+
+        send_text(
+            self.sock,
+            self.addr,
+            f"DOWNLOAD complete "
+            f"{speed:.2f} KB/s\n"
+        )
+
+        self.state = 'COMMAND'
+
+    # ======================================================
+    # common tick
+    # ======================================================
+    def tick(self):
+        if self.state == 'UPLOAD':
+            self.tick_upload()
+
+        elif self.state == 'DOWNLOAD':
+            self.tick_download()
+
+# ==========================================================
+# sessions
+# ==========================================================
+udp_sessions = {}
 
 
-def receive_udp(sock):
-    try:
-        return sock.recvfrom(UDP_BUFFER_SIZE)
-    except BlockingIOError:
-        return None
-    except socket.timeout:
-        return None
-    except ConnectionResetError:
-        return None
+# ==========================================================
+# remove dead sessions
+# ==========================================================
+def cleanup_sessions():
+    remove = []
+
+    for addr, session in udp_sessions.items():
+        if session.state == 'CLOSED':
+            session.close()
+            remove.append(addr)
+            continue
+
+        if session.expired():
+            session.close()
+            remove.append(addr)
+
+    for addr in remove:
+        del udp_sessions[addr]
 
 
-def decode_udp(data):
-    try:
-        return data.decode('utf-8').strip()
-    except UnicodeDecodeError:
-        return None
+# ==========================================================
+# get/create session
+# ==========================================================
+def get_session(sock, addr):
+    session = udp_sessions.get(addr)
+
+    if session is not None:
+        return session
+
+    session = UDPSession(
+        sock,
+        addr
+    )
+
+    udp_sessions[addr] = session
+
+    return session
 
 
-def create_udp_session(sock, addr):
-    print(f"[+] UDP client {addr} started session")
-    return addr, UDPServer(sock, addr)
+# ==========================================================
+# receive all ready packets
+# ==========================================================
+def receive_ready_packets(sock):
+    while True:
+        try:
+            data, addr = sock.recvfrom(
+                UDP_BUFFER_SIZE
+            )
+        except BlockingIOError:
+            break
+        except OSError:
+            break
 
-def process_udp_command(handler, cmd, args):
-    if cmd == 'UPLOAD':
-        handler.handle_upload(args)
-        return
+        session = get_session(
+            sock,
+            addr
+        )
 
-    if cmd == 'DOWNLOAD':
-        handler.handle_download(args)
-        return
-
-    handler.send_error("unknown command")
+        session.on_packet(data)
 
 
-def udp_server_loop(sock, current_client, handler, is_busy):
-    packet = receive_udp(sock)
+# ==========================================================
+# tick all sessions
+# ==========================================================
+def tick_sessions():
+    for session in list(
+        udp_sessions.values()
+    ):
+        session.tick()
 
-    if not packet:
-        return current_client, handler, False
 
-    data, addr = packet
+# ==========================================================
+# main UDP entry
+# вызывается из main_server.py
+# ==========================================================
+def udp_server_loop(sock):
+    receive_ready_packets(
+        sock
+    )
 
-    if is_busy:
-        sock.sendto(b"ACK ERROR BUSY (TCP in progress)", addr)
-        return current_client, handler, False
+    tick_sessions()
 
-    line = decode_udp(data)
-
-    if not line:
-        return current_client, handler, False
-
-    parts = line.split(maxsplit=1)
-    cmd = parts[0].upper()
-    args = parts[1] if len(parts) > 1 else ''
-
-    allowed = {"UPLOAD", "DOWNLOAD", "LIST", "DELETE"}
-
-    if cmd not in allowed:
-        return current_client, handler, False
-
-    if current_client is None:
-        current_client, handler = create_udp_session(sock, addr)
-
-    if addr != current_client:
-        sock.sendto(b"ACK ERROR BUSY (another UDP client)", addr)
-        return current_client, handler, False
-
-    handler.update_activity()
-
-    # transfer-команды вызываем напрямую
-    if cmd == "DOWNLOAD":
-        handler.handle_download(args)
-        return None, None, False
-
-    if cmd == "UPLOAD":
-        handler.handle_upload(args)
-        return None, None, False
-
-    # остальные команды
-    process_udp_command(handler, cmd, args)
-
-    return current_client, handler, False
+    cleanup_sessions()
